@@ -306,6 +306,25 @@ class InotifyFD(BaseThread):
         with self._lock:
             return self._add_callback(path, mask, callback, id_)
 
+    def watch_descriptor_for(self, path: bytes, mask: Mask) -> WatchDescriptor:
+        """Return the kernel's watch descriptor for ``path``.
+
+        A path whose inode is already watched gets its existing descriptor back, with ``mask``
+        added to the events it reports and none removed, so the other callbacks on the watch
+        keep theirs: no callback changes. Otherwise the kernel creates a watch that no callback
+        owns yet, so pass the path to :meth:`add_callback` next.
+
+        :param path:
+            Path to look up.
+        :param mask:
+            Event bit mask, as passed to :meth:`add_callback`.
+        """
+        with self._lock:
+            wd = inotify_add_watch(self._inotify_fd, path, Mask(InotifyConstants.IN_MASK_ADD | mask))
+            if wd == -1:
+                InotifyFD._raise_error()
+            return WatchDescriptor(wd)
+
     def remove_callbacks(self, callbacks: list[tuple[WatchDescriptor, CallbackId]]) -> None:
         """Removes callbacks from WatchDescriptors. If a callback was the last
         callback on a watch, the watch is removed. Otherwise, just the callback
@@ -605,13 +624,20 @@ class InotifyFD(BaseThread):
             Event bit mask.
         """
         # returns an existing watch descriptor, if one already exists for path:
-        wd = inotify_add_watch(self._inotify_fd, path, mask)
+        # IN_MASK_ADD adds mask to an existing watch in the same syscall, so a
+        # later registration cannot narrow the events of an earlier one and
+        # there is no window where the old bits are dropped.
+        wd = inotify_add_watch(self._inotify_fd, path, Mask(InotifyConstants.IN_MASK_ADD | mask))
         if wd == -1:
             InotifyFD._raise_error()
         watch = self._watch_for_wd.get(wd)
         if watch is None:
             watch = Watch(wd, mask, path)
             self._watch_for_wd[wd] = watch
+        elif watch.mask != mask:
+            # Extra bits are harmless: each emitter filters events per its own
+            # event_filter when queueing.
+            watch.mask = Mask(watch.mask | mask)
         return watch
 
     def _remove_callback(self, wd: WatchDescriptor, id_: CallbackId) -> None:
@@ -665,8 +691,7 @@ class InotifyFD(BaseThread):
         if ignore_invalid_argument and err == errno.EINVAL:
             return  # ignore
 
-        if err != errno.EACCES:
-            raise OSError(err, os.strerror(err))
+        raise OSError(err, os.strerror(err))
 
     @staticmethod
     def _parse_event_buffer(event_buffer: bytes) -> Generator[tuple[WatchDescriptor, Mask, int, bytes]]:
